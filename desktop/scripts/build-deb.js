@@ -280,7 +280,7 @@ try {
     `Installed-Size: ${installedSize}`,
     'Depends: libgtk-3-0 | libgtk-3-0t64, libnotify4, libnss3, libxss1, libxtst6, xdg-utils, libatspi2.0-0 | libatspi2.0-0t64, libuuid1, libsecret-1-0',
     'Recommends: libayatana-appindicator3-1 | libappindicator3-1',
-    'Homepage: https://timelogic.pages.dev',
+    'Homepage: https://timelogics.pages.dev',
     'Description: TimeLogic attendance administration',
     ' Desktop administration app for the TimeLogic attendance platform.',
     '',

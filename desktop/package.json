@@ -3,7 +3,7 @@
   "version": "1.0.36",
   "description": "TimeLogic — Admin Desktop App",
   "author": "TimeLogic <support@timelogic.app>",
-  "homepage": "https://timelogic.pages.dev",
+  "homepage": "https://timelogics.pages.dev",
   "main": "electron/main.js",
   "scripts": {
     "dev": "concurrently --kill-others-on-fail \"vite\" \"wait-on http://localhost:5173 && electron .\"",

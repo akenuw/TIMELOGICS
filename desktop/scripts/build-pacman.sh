@@ -25,7 +25,7 @@ pkgver=${PKG_VER}
 pkgrel=1
 pkgdesc="TimeLogic attendance administration. Desktop administration app for the TimeLogic attendance platform."
 arch=('x86_64')
-url="https://timelogic.pages.dev"
+url="https://timelogics.pages.dev"
 license=()
 depends=(
   'alsa-lib'

@@ -31,7 +31,7 @@ const localServiceUrl = (key, fallback) => {
 };
 
 const defaultCorsOrigins = isProduction
-  ? 'https://timelogic-superadmin.pages.dev,https://timelogic.pages.dev,https://timelogic-admin.pages.dev'
+  ? 'https://timelogic-superadminin.pages.dev,https://timelogic-desktopadmin.pages.dev,https://timelogics.pages.dev'
   : 'http://localhost:3000,http://127.0.0.1:3000,http://localhost:3001,http://127.0.0.1:3001,http://localhost:5173,http://127.0.0.1:5173,http://localhost:5174,http://127.0.0.1:5174';
 const localCorsOrigins = `${defaultCorsOrigins},${process.env.CORS_ORIGINS || ''}`
   .split(',')
