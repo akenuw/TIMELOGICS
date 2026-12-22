@@ -75,4 +75,14 @@ async function refresh(user, body) {
   }
   return { ...issue(user,device,grant.key,grant.since), windows };
 }
-module.exports = { issue, authorize, prepare, refresh, check, credential, period };
+async function activate(user, body) {
+  check(enabled() && process.env.KIOSK_OFFLINE_ORG === user.orgId && user.role === 'ADMIN', 'Offline mode unavailable', 403);
+  const deviceId = typeof body?.deviceId === 'string' ? body.deviceId.trim() : '';
+  check(deviceId && body?.stationKey, 'Device ID and station key required', 400);
+  const device = await prisma.kioskDevice.findUnique({ where: { orgId_deviceId: { orgId: user.orgId, deviceId } } });
+  check(device?.isBound && device.deviceType === 'KIOSK', 'This device is not bound as a kiosk station', 403);
+  const lease = issue(user, device, body.stationKey);
+  check(lease, 'Offline mode unavailable', 403);
+  return lease;
+}
+module.exports = { issue, activate, authorize, prepare, refresh, check, credential, period };

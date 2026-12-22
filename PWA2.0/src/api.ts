@@ -173,7 +173,7 @@ export async function getDashboard(sessionId?: string, search?: string): Promise
     const s=await state().catch(()=>undefined);
     if(s && s.user.orgId===data.organization.id){
       // Offline storage is optional while the server is reachable.
-      if(!search && !sessionId && data.totalPages===1 && !s.dashboard){
+      if(!search && data.totalPages===1 && !s.dashboard){
         await change(current=>{
           if(current.user.orgId===data.organization.id)current.dashboard=data;
         }).catch(()=>{});

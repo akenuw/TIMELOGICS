@@ -1,5 +1,5 @@
-import { api, getAccessToken, type Dashboard } from '../api';
-import { change, clock, state, type Lease } from './db';
+import { api, getAccessToken, getOrCreateKioskDeviceId, type AdminUser, type Dashboard } from '../api';
+import { activate, change, clock, publicKey, state, type Lease } from './db';
 import { runFace } from '../biometrics/faceEngine';
 
 type Ack={clientEventId:string;recordId?:string;sessionId:string;status:string;error?:string};
@@ -9,6 +9,20 @@ function notify(name:string,detail:unknown){
 import {applyIndex,prepareRoster,rosterIndex} from './roster';
 import {applyAction,readStudents} from './actions';
 let ready=false;
+let lastError='';
+export function offlineSetupError(){return lastError}
+export async function ensureStationLease(user?:AdminUser){
+  const existing=await state().catch(()=>undefined);
+  if(existing)return existing;
+  if(!user || user.role!=='ADMIN' || !getAccessToken() || !navigator.onLine)return;
+  const deviceId=getOrCreateKioskDeviceId();
+  const stationKey=await publicKey();
+  const {data}=await api.post<{data:Lease}>('/admin/offline/activate',{deviceId,stationKey});
+  await activate(user,deviceId,data);
+  lastError='';
+  notify('outbox_changed',{});
+  return state();
+}
 export async function refreshStation(){
   const s=await state();
   if(!s || !getAccessToken())return;
@@ -40,6 +54,7 @@ export async function refreshStation(){
     Object.assign(current,anchor,{dashboard,students:students?.students,studentsZone:students?.zone});
     return applyIndex(current,rows);
   });
+  lastError='';
   if(missing?.length)void prepareRoster(data.token,missing).catch(()=>{});
   void loadModels().catch(()=>{});
   notify('outbox_changed',{});
@@ -115,11 +130,13 @@ export async function syncOutboxNow(){
     }
   });
 }
-export function startBackgroundSync(){
+export function startBackgroundSync(user?:AdminUser){
   let stopped=false,refreshAt=0,next=0,delay=2000;
   async function tick(){
     if(stopped || !getAccessToken() || Date.now()<next)return;
     try{
+      const ensured=await ensureStationLease(user);
+      if(ensured && !ready)void loadModels().catch(()=>{});
       if(await syncOutboxNow())refreshAt=0;
       if(Date.now()>=refreshAt){
         refreshAt=Date.now()+300000;
@@ -127,8 +144,12 @@ export function startBackgroundSync(){
       }
       delay=2000;
     }catch(err:any){
-      if(err.status===401||err.status===403){
+      const msg=String(err?.message||'');
+      if(err?.status===403 && /released|unavailable|mismatch|expired|suspended/i.test(msg)){
+        lastError=msg;
         await change(s=>{s.lease.until=0}).catch(()=>{});
+      }else if(err?.status===401 || err?.status===403){
+        lastError=msg;
       }
       next=Date.now()+delay;
       delay=Math.min(delay*2,60000);

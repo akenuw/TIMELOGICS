@@ -23,7 +23,7 @@ import {
   Wifi,
   WifiOff,
 } from 'lucide-react';
-import { startBackgroundSync, syncOutboxNow } from './offline/syncEngine';
+import { startBackgroundSync, syncOutboxNow, offlineSetupError } from './offline/syncEngine';
 import { offlineUser, state, now } from './offline/db';
 import {cachedBreak} from './offline/actions';
 import { prepareEmployee } from './offline/attendanceEngine';
@@ -442,7 +442,7 @@ function App() {
 
   useEffect(() => {
     if(!user)return;
-    const stopSync=startBackgroundSync();
+    const stopSync=startBackgroundSync(user);
 
     const updateOnline = () => setIsOnline(navigator.onLine);
     window.addEventListener('online', updateOnline);
@@ -454,15 +454,29 @@ function App() {
         setReadyIds(ids);
         setPendingSyncCount(s?.queue.length||0);
         setReviewCount(s?.queue.filter(x=>x.error).length||0);
-        setOfflineStatus(!s?'':!s.dashboard || !ids.length || !faceReady() || !navigator.serviceWorker?.controller
-          ?'Offline setup incomplete':now(s).time>s.lease.until || now(s).clockChanged
-          ?'Refresh offline access':'Offline ready: '+ids.length+' / '+s.dashboard.employees.length);
+        const setupErr=offlineSetupError();
+        if(!s){
+          setOfflineStatus(setupErr?`Offline unavailable: ${setupErr}`:'Activating offline mode…');
+        }else if(now(s).time>s.lease.until || now(s).clockChanged){
+          setOfflineStatus('Refresh offline access');
+        }else if(!navigator.serviceWorker?.controller){
+          setOfflineStatus('Caching app shell…');
+        }else if(!s.dashboard){
+          setOfflineStatus('Caching roster…');
+        }else if(!faceReady()){
+          setOfflineStatus('Loading face engine…');
+        }else if(!ids.length){
+          setOfflineStatus('Preparing employees…');
+        }else{
+          setOfflineStatus('Offline ready: '+ids.length+' / '+s.dashboard.employees.length);
+        }
       }).catch(()=>setOfflineStatus('Storage unavailable'));
     };
     refreshOutbox();
 
     const onOutboxChanged = () => refreshOutbox();
     const refreshStatus=setInterval(refreshOutbox,60000);
+    navigator.serviceWorker?.addEventListener('controllerchange', onOutboxChanged);
     const onSyncStatus = (e: any) => {
       setSyncingNow(Boolean(e.detail?.syncing));
       if (typeof e.detail?.pendingCount === 'number') {
@@ -489,6 +503,7 @@ function App() {
       window.removeEventListener('timelogic:outbox_changed', onOutboxChanged);
       window.removeEventListener('timelogic:sync_status', onSyncStatus);
       window.removeEventListener('timelogic:sync_complete', onSyncComplete);
+      navigator.serviceWorker?.removeEventListener('controllerchange', onOutboxChanged);
 
     };
   }, [user]);
@@ -584,6 +599,10 @@ function App() {
     async function initAuth() {
       try {
         if(!getAccessToken())return;
+        if(!navigator.onLine){
+          const cached=await offlineUser();
+          if(cached){setUser(cached);return;}
+        }
         try{
           setUser(await getMe());
         }catch(err:any){

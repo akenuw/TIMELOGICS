@@ -27,6 +27,7 @@ const offlineHandler = fn => async (req,res,next) => {
   } catch (error) { next(error); }
 };
 const roster = require('../services/KioskRoster');
+router.post('/offline/activate', authenticate, isAdmin, offlineHandler(offline.activate));
 router.post('/offline/roster', authenticate, isAdmin, offlineHandler(roster.index));
 router.post('/offline/credential', authenticate, isAdmin, stationLimiter,
   [body('employeeId').isUUID()],validate,offlineHandler(roster.packet));
