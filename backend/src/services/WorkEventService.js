@@ -57,7 +57,8 @@ class WorkEventService {
       employeeId: attendanceEvent.employeeId,
       actorId: attendanceEvent.actorId,
       type: attendanceEvent.eventType,
-      occurredAt: attendanceEvent.serverTimestamp,
+      occurredAt: attendanceEvent.networkEvidence?.offline
+        ? attendanceEvent.clientTimestamp : attendanceEvent.serverTimestamp,
       source: attendanceEvent.source,
       status: 'FINALIZED',
       sessionId: attendanceEvent.sessionId,
@@ -69,6 +70,7 @@ class WorkEventService {
       dedupeKey: `attendance-event:${attendanceEvent.id}`,
       metadata: {
         result: attendanceEvent.result,
+        serverTimestamp: attendanceEvent.serverTimestamp,
         clientTimestamp: attendanceEvent.clientTimestamp,
         networkEvidence: attendanceEvent.networkEvidence,
         identityEvidence: attendanceEvent.identityEvidence,

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Camera, RefreshCw, CheckCircle2, AlertCircle } from 'lucide-react';
 
 interface FaceCaptureProps {
-  onCapture: (base64: string, livenessFrames?: string[]) => void;
+  onCapture: (base64: string, livenessFrames?: string[], direction?: number) => void;
   onError?: (message: string) => void;
   disabled?: boolean;
   activeLiveness?: boolean;
@@ -89,18 +89,19 @@ export default function FaceCapture({ onCapture, onError, disabled, activeLivene
     await new Promise((resolve) => window.setTimeout(resolve, 350));
     const first = captureFrame();
     if (!first) { setCapturing(false); return; }
-    setInstruction('Tilt or turn head slightly');
-    await new Promise((resolve) => window.setTimeout(resolve, 400));
+    const direction = crypto.getRandomValues(new Uint8Array(1))[0]%2 ? 1 : -1;
+    setInstruction(direction===1 ? 'Turn slightly to your left' : 'Turn slightly to your right');
+    await new Promise((resolve) => window.setTimeout(resolve, 1150));
     const second = captureFrame();
     if (!second) { setCapturing(false); return; }
-    setInstruction('Hold steady...');
-    await new Promise((resolve) => window.setTimeout(resolve, 350));
+    setInstruction('Face the camera again');
+    await new Promise((resolve) => window.setTimeout(resolve, 950));
     const third = captureFrame();
     if (!third) { setCapturing(false); return; }
     setPreview(third);
     setCaptured(true);
-    setInstruction('Live verification complete');
-    onCapture(third, [first, second, third]);
+    setInstruction('Capture complete');
+    onCapture(third, [first, second, third], direction);
     setCapturing(false);
   }
 

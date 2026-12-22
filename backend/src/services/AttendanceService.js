@@ -960,6 +960,7 @@ class AttendanceService {
         const hasFace = Boolean(hasValidEnrolledFace(employee));
         return {
           ...employee,
+          faceEncodingData: undefined,
           profileImageUrl: hasFace ? 'enrolled' : null,
           hasFaceEnrolled: hasFace,
           attendance: openByEmployee.get(employee.id) ?? employee.attendanceRecords?.[0] ?? todayByEmployee.get(employee.id) ?? null,
@@ -1003,7 +1004,7 @@ class AttendanceService {
         clockOutTime: null,
       },
       orderBy: { clockInTime: 'desc' },
-      select: { sessionId: true, clockInTime: true, clockOutTime: true },
+      select: { id: true, sessionId: true, clockInTime: true, clockOutTime: true },
     });
 
     // If no open record, check if they checked out today
@@ -1028,6 +1029,7 @@ class AttendanceService {
     const hasFace = Boolean(hasValidEnrolledFace(employee));
     return {
       ...employee,
+      faceEncodingData: undefined,
       hasFaceEnrolled: hasFace,
       profileImageUrl: hasFace ? 'enrolled' : null,
       attendance: record ?? null,
@@ -1255,21 +1257,9 @@ class AttendanceService {
           failedCount++;
         }
       } catch (err) {
-        if (err.status === 409 || err.message?.includes('Already clocked in') || err.message?.includes('already checked out')) {
-          results.push({
-            clientEventId,
-            status: 'ALREADY_SYNCED',
-            message: err.message,
-          });
-          syncedCount++;
-        } else {
-          results.push({
-            clientEventId,
-            status: 'FAILED',
-            error: err.message || 'Sync failed',
-          });
-          failedCount++;
-        }
+        results.push({clientEventId,status:err.status===409?'REVIEW_REQUIRED':'FAILED',
+          error:err.message || 'Sync failed'});
+        failedCount++;
       }
     }
 

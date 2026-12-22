@@ -208,12 +208,12 @@ class WorkforceRecordEngine {
       },
       {
         stageNumber: 4,
-        title: 'Tamper-Proof Monotonic Timestamp',
+        title: 'Attendance time and receipt',
         status: clockIn ? 'SYNCHRONIZED' : 'PENDING',
         timestamp: clockIn,
-        summary: clockIn ? 'Server Monotonic Time Verified' : 'Awaiting Timestamp',
+        summary: checkInEvent?.networkEvidence?.offline ? 'Signed offline kiosk time' : clockIn ? 'Server time' : 'Awaiting Timestamp',
         details: {
-          serverTimestamp: clockIn ? clockIn.toISOString() : null,
+          serverTimestamp: checkInEvent?.serverTimestamp?.toISOString() ?? null,
           clientTimestamp: checkInEvent?.clientTimestamp ? new Date(checkInEvent.clientTimestamp).toISOString() : null,
           skewDeltaSeconds: checkInEvent?.clientTimestamp && clockIn ? Math.abs(Math.round((clockIn.getTime() - new Date(checkInEvent.clientTimestamp).getTime()) / 1000)) : 0,
         },

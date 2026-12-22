@@ -117,6 +117,9 @@ const stationLogin = async (req, res, next) => {
       platform,
       firmwareVersion,
     });
+    if (req.body.stationKey && result.boundDevice) {
+      result.offline = require('../services/OfflineStation').issue(result.user,result.boundDevice,req.body.stationKey);
+    }
     res.json({ success: true, data: result });
   } catch (err) { next(err); }
 };

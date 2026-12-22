@@ -109,6 +109,23 @@ def health():
     return jsonify({'status': 'ok', 'engine': 'opencv_sface_ultra_fast'})
 
 
+@app.route('/offline-template', methods=['POST'])
+def offline_template():
+    if not INTERNAL_SERVICE_SECRET:
+        return jsonify({'error': 'Internal authentication required'}), 503
+    image = (request.get_json(silent=True) or {}).get('image')
+    if not isinstance(image, str) or not image.startswith('data:image/'):
+        return jsonify({'error': 'Enrollment image required'}), 400
+    img = decode_image(image)
+    detector.setInputSize((img.shape[1], img.shape[0]))
+    _, faces = detector.detect(img)
+    if faces is None or len(faces) != 1:
+        return jsonify({'error': 'One face required'}), 422
+    vector = recognizer.feature(recognizer.alignCrop(img, faces[0])).flatten()
+    vector = vector / max(float(np.linalg.norm(vector)), 1e-9)
+    return jsonify({'template': vector.tolist()}), 200, {'Cache-Control': 'no-store'}
+
+
 @app.route('/verify', methods=['POST'])
 def verify():
     """Verify live capture against stored photo."""

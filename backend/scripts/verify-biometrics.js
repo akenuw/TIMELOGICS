@@ -89,7 +89,7 @@ async function main() {
     const token = jwt.sign({ sub: adminUser.id, role: 'ADMIN', orgId }, env.JWT_ACCESS_SECRET, { expiresIn: '1h' });
 
     // 3. Prepare face image (Lena test image)
-    const lenaPath = '/tmp/lena.jpg';
+    const lenaPath = path.join(require('node:os').tmpdir(), 'lena.jpg');
     if (!fs.existsSync(lenaPath)) {
       const resp = await fetch('https://raw.githubusercontent.com/opencv/opencv/master/samples/data/lena.jpg');
       fs.writeFileSync(lenaPath, Buffer.from(await resp.arrayBuffer()));

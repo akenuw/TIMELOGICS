@@ -44,7 +44,7 @@ async function postToDeepFace(pathname, payload) {
  * @param {Buffer|Uint8Array|null} faceEncodingBuffer - binary data stored in database
  * @returns {{ verified: boolean, distance: number, threshold: number, is_real: boolean|null }}
  */
-async function verifyFace(liveImageBase64, storedPhotoPath, faceEncodingBuffer) {
+async function enrolledImage(storedPhotoPath, faceEncodingBuffer) {
   let fileBuffer;
   let ext = '.jpg';
 
@@ -92,6 +92,21 @@ async function verifyFace(liveImageBase64, storedPhotoPath, faceEncodingBuffer) 
   const mime = ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
   const storedBase64 = `data:${mime};base64,${fileBuffer.toString('base64')}`;
 
+  return storedBase64;
+}
+
+async function offlineTemplate(employee) {
+  if (!process.env.INTERNAL_SERVICE_SECRET) throw Object.assign(new Error('Private face service required'),{status:503});
+  const image = await enrolledImage(employee.profileImageUrl,employee.faceEncodingData);
+  const res = await postToDeepFace('/offline-template',{image});
+  if (!res.ok) throw Object.assign(new Error('Face template unavailable. Check enrollment.'),{status:503});
+  const {template} = await res.json();
+  if (template?.length !== 128 || !template.every(Number.isFinite)) throw new Error('Invalid template');
+  return template;
+}
+
+async function verifyFace(liveImageBase64, storedPhotoPath, faceEncodingBuffer) {
+  const storedBase64 = await enrolledImage(storedPhotoPath,faceEncodingBuffer);
   const response = await postToDeepFace('/verify', {
     img1: liveImageBase64,
     img2: storedBase64,
@@ -293,4 +308,4 @@ function hasValidEnrolledFace(employeeOrPath) {
   }
 }
 
-module.exports = { verifyFace, verifyLiveness, performFaceVerification, validateFaceEnrollment, hasValidEnrolledFace };
+module.exports = { offlineTemplate, verifyFace, verifyLiveness, performFaceVerification, validateFaceEnrollment, hasValidEnrolledFace };
