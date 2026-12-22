@@ -18,6 +18,24 @@ const env = require('../config/env');
 // Enforce active subscription on admin operations (except redeem-code and subscription-status)
 router.use(checkSubscription);
 
+const offline = require('../services/OfflineStation');
+const attendance = require('../services/AttendanceService');
+const offlineHandler = fn => async (req,res,next) => {
+  try {
+    res.set('Cache-Control','no-store');
+    res.json({success:true,data:await fn(req.user,req.body,attendance)});
+  } catch (error) { next(error); }
+};
+const roster = require('../services/KioskRoster');
+router.post('/offline/roster', authenticate, isAdmin, offlineHandler(roster.index));
+router.post('/offline/credential', authenticate, isAdmin, stationLimiter,
+  [body('employeeId').isUUID()],validate,offlineHandler(roster.packet));
+router.post('/offline/prepare', authenticate, isAdmin, stationLimiter,
+  [body('employeeId').isUUID(),body('password').isString().notEmpty()],validate,offlineHandler(offline.prepare));
+router.post('/offline/refresh', authenticate, isAdmin, offlineHandler(offline.refresh));
+router.post('/offline/sync', authenticate, isAdmin, stationLimiter,
+  offlineHandler((user,body)=>require('../services/OfflineSyncService').batch(user,body.records)));
+
 // Secure employee station. The admin session must already be authenticated;
 // the employee then confirms their own password for each manual action.
 router.get('/manual-attendance', authenticate, isAdmin, ctrl.getManualAttendance);

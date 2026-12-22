@@ -1,12 +1,11 @@
 import { API_URL } from './config';
-import {
-  cacheStationAuth,
-  verifyOfflineStationAuth,
-  cacheRosterAndSessions,
-  getCachedRoster,
-  findEmployeeOffline,
-  getStationAuthCache,
-} from './offline/db';
+import { activate, change, localDashboard, logoutStation, overlay, publicKey, state, type Lease } from './offline/db';
+import { capture, prepareEmployee } from './offline/attendanceEngine';
+import {cachedBreak,kioskAction,studentList} from './offline/actions';
+export function transport(error:any){
+  if(error?.status)return [502,503,504].includes(error.status);
+  return error?.message?.startsWith('Unable to connect');
+}
 
 let accessToken = localStorage.getItem('timelogic_admin_access');
 let refreshPromise: Promise<boolean> | null = null;
@@ -19,6 +18,7 @@ export function getAccessToken() {
 }
 
 export function clearSession() {
+  logoutStation();
   accessToken = null;
   localStorage.removeItem('timelogic_admin_access');
   localStorage.removeItem('timelogic_admin_refresh');
@@ -26,29 +26,16 @@ export function clearSession() {
 
 async function refresh(): Promise<boolean> {
   let token = localStorage.getItem('timelogic_admin_refresh');
-  if (!token) {
-    const cached = await getStationAuthCache().catch(() => null);
-    if (cached?.refreshToken) {
-      token = cached.refreshToken;
-      localStorage.setItem('timelogic_admin_refresh', token);
-      if (cached.accessToken) {
-        accessToken = cached.accessToken;
-        localStorage.setItem('timelogic_admin_access', cached.accessToken);
-      }
-    }
-  }
   if (!token) return false;
   if (!refreshPromise) {
     refreshPromise = fetch(`${API_URL}/auth/refresh`, {
-      method: 'POST',
+      method: 'POST',signal:AbortSignal.timeout(20000),
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ refreshToken: token }),
     }).then(async (response) => {
       const body = await response.json().catch(() => null);
       if (!response.ok || !body?.data?.accessToken) {
-        if (response.status === 401 || response.status === 403) {
-          return false;
-        }
+        if([502,503,504].includes(response.status))throw Error('Unable to connect to TimeLogic.');
         return false;
       }
       accessToken = body.data.accessToken;
@@ -58,7 +45,7 @@ async function refresh(): Promise<boolean> {
       }
       return true;
     }).catch(() => {
-      return false;
+      throw Error('Unable to connect to TimeLogic.');
     }).finally(() => {
       refreshPromise = null;
     });
@@ -71,6 +58,7 @@ async function request<T>(path: string, options: RequestInit = {}, retry = true)
   let response: Response;
   try {
     response = await fetch(`${API_URL}${path}`, {
+      signal:AbortSignal.timeout(/check-in|offline\/(credential|prepare)/.test(path)?65000:20000),
       ...options,
       headers: {
         'Content-Type': 'application/json',
@@ -83,13 +71,13 @@ async function request<T>(path: string, options: RequestInit = {}, retry = true)
     throw new Error('Unable to connect to TimeLogic services. Please check your internet connection and try again.');
   }
   const body = await response.json().catch(() => null);
-  if (response.status === 401 && retry && !path.includes('/auth/')) {
+  if (response.status === 401 && retry && (!path.includes('/auth/') || path==='/auth/me')) {
     if (await refresh()) return request<T>(path, options, false);
-    // Do NOT wipe tokens on background polling 401 errors.
-    // Throw auth error so caller can gracefully use offline fallback.
-    throw new Error('Your session expired. Please sign in again.');
+    await change(s=>{s.lease.until=0}).catch(()=>{});
+    throw Object.assign(Error('Your session expired. Please sign in again.'),{status:401});
   }
   if (response.status === 403 && (body?.code === 'SUBSCRIPTION_EXPIRED' || body?.code === 'ORGANIZATION_SUSPENDED')) {
+    await change(s=>{s.lease.until=0}).catch(()=>{});
     window.dispatchEvent(new CustomEvent('kiosk:subscription_expired', { detail: body }));
   }
   if (!response.ok) {
@@ -137,292 +125,145 @@ export function getKioskDeviceMeta() {
 }
 
 export async function login(identifier: string, password: string): Promise<AdminUser> {
-  const meta = getKioskDeviceMeta();
+  const meta = {...getKioskDeviceMeta(),stationKey:await publicKey().catch(()=>undefined)};
   const body = identifier.includes('@')
     ? { email: identifier, password, ...meta }
-    : { employeeCode: identifier, password, ...meta };
+    : { identifier, password, ...meta };
 
-  try {
-    const response = await api.post<{ data: { accessToken: string; refreshToken: string; user: AdminUser; boundDevice?: any } }>('/auth/station-login', body);
+  {
+    const response = await api.post<{ data: { accessToken: string; refreshToken: string; user: AdminUser; offline?:Lease; boundDevice?: any } }>('/auth/station-login', body);
     if (!['ADMIN', 'SUPER_ADMIN'].includes(response.data.user.role)) throw new Error('Only administrator accounts can use this station.');
     accessToken = response.data.accessToken;
     localStorage.setItem('timelogic_admin_access', response.data.accessToken);
     localStorage.setItem('timelogic_admin_refresh', response.data.refreshToken);
 
-    // Cache credentials and tokens for offline emergency unlocking and persistence
-    await cacheStationAuth(response.data.user, identifier, password, {
-      accessToken: response.data.accessToken,
-      refreshToken: response.data.refreshToken,
-    });
-
-    return response.data.user;
-  } catch (error: any) {
-    if (!navigator.onLine || error.message?.includes('Unable to connect') || error.message?.includes('Failed to fetch')) {
-      const offlineUser = await verifyOfflineStationAuth(identifier, password);
-      if (offlineUser) {
-        (offlineUser as any).isOffline = true;
-        return offlineUser;
-      }
-      throw new Error('No internet connection. Offline credentials do not match or this station has not been authenticated online yet.');
+    logoutStation();
+    if(response.data.offline){
+      await activate(response.data.user,meta.deviceId,response.data.offline).catch(()=>logoutStation());
+      void navigator.storage?.persist?.().catch(()=>false);
     }
-    throw error;
+    return response.data.user;
   }
 }
 
 export interface AdminUser { id: string; firstName: string; lastName: string; role: string; orgId: string; organization?: Organization; isOffline?: boolean }
 export interface Organization { id: string; name: string; allowManualCheckIn: boolean; hasStudents?: boolean; requireFaceVerification?: boolean; timezone?: string | null }
-export interface Attendance { sessionId?: string; clockInTime?: string | null; clockOutTime?: string | null; status?: string | null; penalty?: number | null; session?: { office?: { timezone?: string | null } | null } | null }
+export interface Attendance { id?:string; sessionId?: string; clockInTime?: string | null; clockOutTime?: string | null; status?: string | null; penalty?: number | null; session?: { office?: { timezone?: string | null } | null } | null }
 export interface Office { id: string; name: string; timezone?: string | null; openTime?: string | null; closeTime?: string | null; breakStart?: string | null; breakEnd?: string | null; breakMinutes?: number | null; graceMinutes?: number | null; lateAfterMinutes?: number | null }
 export interface Employee { id: string; firstName: string; lastName: string; email?: string | null; employeeCode?: string | null; profileImageUrl?: string | null; hasFaceEnrolled?: boolean; department?: { name?: string | null } | string | null; officeId?: string | null; office?: Office | { id: string; name: string } | null; shiftType?: string | null; checkInMethod: string; attendance?: Attendance | null }
 export interface Session { id: string; sessionName?: string | null; office?: Office | string | null; startTime?: string | null; endTime?: string | null }
 export interface Dashboard { enabled: boolean; serverTime: string; organization: Organization; offices?: Office[]; activeSessions: Session[]; selectedSession: Session | null; employees: Employee[]; total?: number; totalPages?: number; isOffline?: boolean }
 export interface LiveAttendance { employeeId: string; clockInTime?: string | null; clockOutTime?: string | null; employee?: Employee }
 export interface ActionResult { record?: Attendance; status?: string; penalty?: number; clockInTime?: string; clockOutTime?: string; serverTime?: string; isOffline?: boolean }
-export interface BreakRecord { id: string; employeeId: string; breakType: string; startTime: string; endTime?: string | null; durationMinutes?: number | null; lifecycleStatus?: string }
+export interface BreakRecord { isOffline?:boolean; id: string; employeeId: string; breakType: string; startTime: string; endTime?: string | null; durationMinutes?: number | null; lifecycleStatus?: string }
 export interface Student { id: string; firstName: string; lastName: string; studentCode: string; className?: string | null; status: string; todayAttendance?: { id: string; checkInTime: string; checkOutTime?: string | null } | null }
 
 export async function getMe() {
-  if (!accessToken) {
-    accessToken = localStorage.getItem('timelogic_admin_access');
-    if (!accessToken) {
-      const cached = await getStationAuthCache().catch(() => null);
-      if (cached?.accessToken) {
-        accessToken = cached.accessToken;
-        localStorage.setItem('timelogic_admin_access', cached.accessToken);
-        if (cached.refreshToken) {
-          localStorage.setItem('timelogic_admin_refresh', cached.refreshToken);
-        }
-      }
-    }
-  }
   return (await api.get<{ data: AdminUser }>('/auth/me')).data;
 }
 
 export async function getDashboard(sessionId?: string, search?: string): Promise<Dashboard> {
   const query = new URLSearchParams({ page: '1', limit: '200' });
-  if (sessionId) query.set('sessionId', sessionId);
+  if (sessionId && !sessionId.startsWith('schedule:')) query.set('sessionId', sessionId);
   if (search) query.set('search', search);
 
   try {
-    const data = (await api.get<{ data: Dashboard }>(`/admin/manual-attendance?${query}`)).data;
-    if (data && Array.isArray(data.employees)) {
-      cacheRosterAndSessions(data.employees, data.activeSessions || []).catch(() => {});
-
-      // Overlay any still-pending outbox items so local headcount never flickers
-      const { getPendingOutbox } = await import('./offline/db');
-      const pending = await getPendingOutbox().catch(() => []);
-      for (const item of pending) {
-        const emp = data.employees.find(
-          (e) =>
-            e.id === item.employeeId ||
-            `${e.firstName} ${e.lastName}`.toLowerCase() === item.employeeName.toLowerCase() ||
-            e.employeeCode?.toLowerCase() === item.employeeName.toLowerCase()
-        );
-        if (emp) {
-          if (item.type === 'check_in') {
-            emp.attendance = {
-              ...(emp.attendance || {}),
-              sessionId: item.sessionId || emp.attendance?.sessionId,
-              clockInTime: item.timestamp,
-              clockOutTime: null,
-              status: 'PRESENT',
-            };
-          } else if (item.type === 'check_out') {
-            if (emp.attendance) {
-              emp.attendance.clockOutTime = item.timestamp;
-            }
-          }
-        }
+    const data=(await api.get<{data:Dashboard}>('/admin/manual-attendance?'+query)).data;
+    if(!data.enabled)await change(s=>{s.dashboard=data;s.credentials={}}).catch(()=>{});
+    const s=await state().catch(()=>undefined);
+    if(s && s.user.orgId===data.organization.id){
+      // Offline storage is optional while the server is reachable.
+      if(!search && !sessionId && data.totalPages===1 && !s.dashboard){
+        await change(current=>{
+          if(current.user.orgId===data.organization.id)current.dashboard=data;
+        }).catch(()=>{});
       }
+      data.employees=data.employees.map(e=>overlay(e,s));
     }
     return data;
-  } catch (err: any) {
-    // ALWAYS fall back to cached roster when request fails (offline, 401, network drop, etc.)!
-    const cached = await getCachedRoster().catch(() => null);
-    if (cached && cached.employees.length > 0) {
-      let employees = cached.employees;
-      if (search && search.trim()) {
-        const s = search.trim().toLowerCase();
-        employees = employees.filter(
-          (e) =>
-            e.firstName.toLowerCase().includes(s) ||
-            e.lastName.toLowerCase().includes(s) ||
-            e.employeeCode?.toLowerCase().includes(s) ||
-            e.email?.toLowerCase().includes(s)
-        );
+  }catch(error){
+    if(!transport(error))throw error;
+    return localDashboard(sessionId,search);
+  }
+}
+
+export async function findManualEmployee(email:string):Promise<Employee>{
+  const value=email.trim().toLowerCase();
+  try{
+    const {data}=await api.get<{data:Employee}>('/admin/manual-attendance/employee?'+new URLSearchParams({email:value}));
+    const s=await state().catch(()=>undefined);
+    return s?overlay(data,s):data;
+  }catch(error){
+    if(!transport(error))throw error;
+    const employee=(await localDashboard()).employees.find(e=>e.email?.toLowerCase()===value);
+    if(!employee)throw Error('This employee is unavailable on this station.');
+    return employee;
+  }
+}
+
+async function submit(type:'check_in'|'check_out',employeeId:string,sessionId:string|undefined,password:string,
+  faceImage?:string,livenessFrames:string[]=[],direction=0):Promise<ActionResult>{
+  const started=performance.now();
+  const idempotencyKey=crypto.randomUUID();
+  const s=await state().catch(()=>undefined);
+  const queued=s?.queue.some(x=>x.event.employeeId===employeeId);
+  if(!queued && !sessionId?.startsWith('schedule:')){
+    const path=type==='check_in'?'check-in':'check-out';
+    try{
+      const {data}=await api.post<{data:ActionResult}>('/admin/manual-attendance/'+path,
+        {employeeId,sessionId,password,faceImage,livenessFrames,idempotencyKey});
+      if(s){
+        await change(current=>{
+          const emp=current.dashboard?.employees.find(e=>e.id===employeeId);
+          if(emp && data.record)emp.attendance=data.record;
+        }).catch(()=>{});
+        if(type==='check_in' && faceImage && !s.credentials[employeeId] && !s.breaks){
+          void prepareEmployee(employeeId,password).catch(()=>{});
+        }
       }
-      const selectedSession = cached.sessions.find((s) => s.id === sessionId) || cached.sessions[0] || null;
-      return {
-        enabled: true,
-        serverTime: new Date().toISOString(),
-        organization: {
-          id: 'offline-org',
-          name: 'Offline Kiosk Terminal',
-          allowManualCheckIn: true,
-        },
-        activeSessions: cached.sessions,
-        selectedSession,
-        employees,
-        total: employees.length,
-        totalPages: 1,
-        isOffline: true,
-      };
-    }
-    throw err;
-  }
-}
-
-export async function findManualEmployee(email: string): Promise<Employee> {
-  const cleanEmail = email.trim().toLowerCase();
-  let emp: Employee | null = null;
-  try {
-    const query = new URLSearchParams({ email: cleanEmail });
-    emp = (await api.get<{ data: Employee }>(`/admin/manual-attendance/employee?${query}`)).data;
-  } catch {
-    emp = await findEmployeeOffline(cleanEmail);
-  }
-
-  if (!emp) {
-    emp = await findEmployeeOffline(cleanEmail);
-  }
-
-  if (!emp) {
-    throw new Error('No active employee was found with that registered Gmail address.');
-  }
-
-  // ALWAYS overlay any pending attendance action from outbox onto this employee!
-  const { getPendingOutbox } = await import('./offline/db');
-  const pending = await getPendingOutbox().catch(() => []);
-  const matching = pending.find(
-    (p) =>
-      p.employeeId === emp!.id ||
-      p.employeeName?.toLowerCase() === `${emp!.firstName} ${emp!.lastName}`.toLowerCase()
-  );
-  if (matching) {
-    if (matching.type === 'check_in') {
-      emp.attendance = {
-        sessionId: matching.sessionId || emp.attendance?.sessionId,
-        clockInTime: matching.timestamp,
-        clockOutTime: null,
-        status: 'PRESENT',
-      };
-    } else if (matching.type === 'check_out') {
-      emp.attendance = {
-        ...(emp.attendance || {}),
-        clockOutTime: matching.timestamp,
-      };
+      return data;
+    }catch(error){
+      if(!transport(error))throw error;
     }
   }
-
-  return emp;
+  return capture(type,employeeId,sessionId,password,livenessFrames,direction,idempotencyKey,started,s);
+}
+export function manualCheckIn(employeeId:string,sessionId:string,password:string,
+  faceImage?:string,frames?:string[],direction?:number){
+  return submit('check_in',employeeId,sessionId,password,faceImage,frames,direction);
+}
+export function manualCheckOut(employeeId:string,sessionId:string|undefined,password:string){
+  return submit('check_out',employeeId,sessionId,password);
 }
 
-export async function manualCheckIn(
-  employeeId: string,
-  sessionId: string,
-  password: string,
-  faceImage?: string,
-  livenessFrames?: string[],
-  employeeName = 'Employee'
-): Promise<ActionResult> {
-  if (!navigator.onLine) {
-    throw new Error('Manual attendance requires a live connection so the server can verify identity and liveness.');
-  }
-
-  const payload: any = {
-    employeeId,
-    sessionId,
-    password,
-    idempotencyKey: crypto.randomUUID(),
-  };
-
-  if (faceImage && typeof faceImage === 'string' && faceImage.trim()) {
-    payload.faceImage = faceImage;
-  }
-  if (Array.isArray(livenessFrames) && livenessFrames.length >= 3) {
-    payload.livenessFrames = livenessFrames;
-  }
-
-  try {
-    return (await api.post<{ data: ActionResult }>('/admin/manual-attendance/check-in', payload)).data;
-  } catch (error: any) {
-    if (error.message?.includes('Unable to connect') || error.message?.includes('Failed to fetch') || !navigator.onLine) {
-      throw new Error('Manual attendance requires a live connection so the server can verify identity and liveness.');
-    }
-    throw error;
-  }
-}
-
-export async function manualCheckOut(
-  employeeId: string,
-  sessionId: string | undefined,
-  password: string,
-  employeeName = 'Employee'
-): Promise<ActionResult> {
-  if (!navigator.onLine) {
-    throw new Error('Manual attendance requires a live connection so the server can verify the authenticated employee.');
-  }
-
-  const payload: any = {
-    employeeId,
-    password,
-    idempotencyKey: crypto.randomUUID(),
-  };
-  if (sessionId) {
-    payload.sessionId = sessionId;
-  }
-
-  try {
-    return (await api.post<{ data: ActionResult }>('/admin/manual-attendance/check-out', payload)).data;
-  } catch (error: any) {
-    if (error.message?.includes('Unable to connect') || error.message?.includes('Failed to fetch') || !navigator.onLine) {
-      throw new Error('Manual attendance requires a live connection so the server can verify the authenticated employee.');
-    }
-    throw error;
-  }
-}
 export async function startEmployeeBreak(employeeId: string, breakType = 'LUNCH') {
-  return (await api.post<{ data: BreakRecord }>(`/admin/breaks/${employeeId}/start`, { breakType })).data;
+  return kioskAction('break_start',employeeId,async()=>(await api.post<{ data: BreakRecord }>(`/admin/breaks/${employeeId}/start`, { breakType })).data);
 }
 export async function endEmployeeBreak(employeeId: string, breakId: string) {
-  return (await api.put<{ data: BreakRecord }>(`/admin/breaks/${employeeId}/${breakId}/end`, {})).data;
+  return kioskAction('break_end',employeeId,async()=>(await api.put<{ data: BreakRecord }>(`/admin/breaks/${employeeId}/${breakId}/end`, {})).data,breakId);
 }
 export async function getEmployeeBreak(employeeId: string) {
   try {
+    const s=await state().catch(()=>undefined);
+    if(s?.queue.some(x=>x.event.employeeId===employeeId && x.event.type.startsWith('break_')))return cachedBreak(employeeId);
     const records = (await api.get<{ data: BreakRecord[] }>(`/breaks/daily/${employeeId}`)).data;
     return records.find((record) => !record.endTime) ?? null;
   } catch (error) {
     const status = (error as Error & { status?: number }).status;
     if (status === 404) return null;
+    if(transport(error))return cachedBreak(employeeId);
     throw error;
   }
 }
 export async function getLiveAttendance() {
   return (await api.get<{ data: LiveAttendance[] }>('/attendance/live')).data;
 }
-export async function getStudents(search = '') {
-  const query = new URLSearchParams({ limit: '200', status: 'ACTIVE' });
-  if (search.trim()) query.set('search', search.trim());
-  try {
-    return (await api.get<{ data: { students: Student[] } }>(`/admin/students?${query}`)).data;
-  } catch {
-    return (await api.get<{ data: { students: Student[] } }>(`/students?${query}`)).data;
-  }
-}
-export async function checkInStudent(studentId: string) {
-  try {
-    return (await api.post<{ data: Student }>(`/admin/students/${studentId}/check-in`, {})).data;
-  } catch {
-    return (await api.post<{ data: Student }>(`/students/${studentId}/check-in`, {})).data;
-  }
-}
-export async function checkOutStudent(studentId: string) {
-  try {
-    return (await api.post<{ data: Student }>(`/admin/students/${studentId}/check-out`, {})).data;
-  } catch {
-    return (await api.post<{ data: Student }>(`/students/${studentId}/check-out`, {})).data;
-  }
-}
+export const getStudents=(search='')=>studentList(search.trim());
+type Visit=NonNullable<Student['todayAttendance']>;
+export const checkInStudent=(id:string)=>kioskAction('student_in',id,
+  async()=>(await api.post<{data:Visit}>('/admin/students/'+id+'/check-in',{})).data);
+export const checkOutStudent=(id:string)=>kioskAction('student_out',id,
+  async()=>(await api.post<{data:Visit}>('/admin/students/'+id+'/check-out',{})).data);
 export async function enrollFace(
   employeeId: string,
   imageOrBlob: string | Blob

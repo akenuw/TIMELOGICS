@@ -24,7 +24,11 @@ import {
   WifiOff,
 } from 'lucide-react';
 import { startBackgroundSync, syncOutboxNow } from './offline/syncEngine';
-import { getOutboxCount } from './offline/db';
+import { offlineUser, state, now } from './offline/db';
+import {cachedBreak} from './offline/actions';
+import { prepareEmployee } from './offline/attendanceEngine';
+import { faceReady } from './offline/syncEngine';
+import { SyncHistory } from './components/SyncHistory';
 import {
   clearSession,
   enrollFace,
@@ -406,6 +410,7 @@ function App() {
   // Form states in modal
   const [password, setPassword] = useState('');
   const [faceImage, setFaceImage] = useState('');
+  const [headDirection,setHeadDirection]=useState(0);
   const [livenessFrames, setLivenessFrames] = useState<string[]>([]);
   const [faceCaptureKey, setFaceCaptureKey] = useState(0);
   const [actionBusy, setActionBusy] = useState(false);
@@ -429,22 +434,35 @@ function App() {
 
   // Offline & Background Sync States
   const [isOnline, setIsOnline] = useState<boolean>(navigator.onLine);
+  const [offlineStatus,setOfflineStatus]=useState('');
+  const [readyIds,setReadyIds]=useState<string[]>([]);
+  const [reviewCount,setReviewCount]=useState(0);
   const [pendingSyncCount, setPendingSyncCount] = useState<number>(0);
   const [syncingNow, setSyncingNow] = useState<boolean>(false);
 
   useEffect(() => {
-    startBackgroundSync();
+    if(!user)return;
+    const stopSync=startBackgroundSync();
 
     const updateOnline = () => setIsOnline(navigator.onLine);
     window.addEventListener('online', updateOnline);
     window.addEventListener('offline', updateOnline);
 
     const refreshOutbox = () => {
-      getOutboxCount().then(setPendingSyncCount).catch(() => {});
+      state().then(s=>{
+        const ids=Object.keys(s?.credentials||{});
+        setReadyIds(ids);
+        setPendingSyncCount(s?.queue.length||0);
+        setReviewCount(s?.queue.filter(x=>x.error).length||0);
+        setOfflineStatus(!s?'':!s.dashboard || !ids.length || !faceReady() || !navigator.serviceWorker?.controller
+          ?'Offline setup incomplete':now(s).time>s.lease.until || now(s).clockChanged
+          ?'Refresh offline access':'Offline ready: '+ids.length+' / '+s.dashboard.employees.length);
+      }).catch(()=>setOfflineStatus('Storage unavailable'));
     };
     refreshOutbox();
 
     const onOutboxChanged = () => refreshOutbox();
+    const refreshStatus=setInterval(refreshOutbox,60000);
     const onSyncStatus = (e: any) => {
       setSyncingNow(Boolean(e.detail?.syncing));
       if (typeof e.detail?.pendingCount === 'number') {
@@ -456,27 +474,24 @@ function App() {
         setNotice(`✓ Synced ${e.detail.synced} offline attendance record(s) to cloud!`);
       }
       refreshOutbox();
-      void load(true);
-    };
-
-    const onReloadDashboard = () => {
-      void load(true);
     };
 
     window.addEventListener('timelogic:outbox_changed', onOutboxChanged);
     window.addEventListener('timelogic:sync_status', onSyncStatus);
     window.addEventListener('timelogic:sync_complete', onSyncComplete);
-    window.addEventListener('timelogic:reload_dashboard', onReloadDashboard);
+
 
     return () => {
+      stopSync();
+      clearInterval(refreshStatus);
       window.removeEventListener('online', updateOnline);
       window.removeEventListener('offline', updateOnline);
       window.removeEventListener('timelogic:outbox_changed', onOutboxChanged);
       window.removeEventListener('timelogic:sync_status', onSyncStatus);
       window.removeEventListener('timelogic:sync_complete', onSyncComplete);
-      window.removeEventListener('timelogic:reload_dashboard', onReloadDashboard);
+
     };
-  }, []);
+  }, [user]);
 
   // Kiosk Privacy Mode States
   const [kioskEmail, setKioskEmail] = useState('');
@@ -555,22 +570,10 @@ function App() {
     setResetCountdown(null);
     try {
       const emp = await findManualEmployee(email);
-      // Double check if this employee was already optimistically updated in dashboard.employees
-      const currentInDashboard = dashboard?.employees.find(
-        (item) => item.id === emp.id || item.email?.toLowerCase() === email
-      );
-      if (currentInDashboard?.attendance?.clockInTime && !emp.attendance?.clockInTime) {
-        emp.attendance = currentInDashboard.attendance;
-      }
       setIdentifiedEmployee(emp);
     } catch (err: unknown) {
-      const e = err as Error;
-      const local = dashboard?.employees.find((item) => item.email?.toLowerCase() === email);
-      if (local) {
-        setIdentifiedEmployee(local);
-      } else {
-        setKioskError(e.message || 'No active employee was found with that registered Gmail address.');
-      }
+      setIdentifiedEmployee(null);
+      setKioskError(err instanceof Error ? err.message : 'Employee lookup failed.');
     } finally {
       setKioskBusy(false);
     }
@@ -580,47 +583,15 @@ function App() {
   useEffect(() => {
     async function initAuth() {
       try {
-        let token = getAccessToken();
-        if (!token) {
-          const { getStationAuthCache } = await import('./offline/db');
-          const cachedAuth = await getStationAuthCache();
-          if (cachedAuth?.user) {
-            setUser({
-              ...cachedAuth.user,
-              isOffline: !navigator.onLine,
-            });
-            return;
-          }
-          setBooting(false);
-          return;
-        }
-
-        try {
-          const me = await getMe();
-          setUser(me);
-        } catch (err: any) {
-          if (!navigator.onLine || err?.message?.includes('Unable to connect') || err?.message?.includes('Failed to fetch')) {
-            const { getStationAuthCache, getCachedRoster } = await import('./offline/db');
-            const cachedAuth = await getStationAuthCache();
-            if (cachedAuth?.user) {
-              setUser({ ...cachedAuth.user, isOffline: true });
-              return;
-            }
-            const cached = await getCachedRoster();
-            if (cached.employees.length > 0) {
-              setUser({
-                id: 'offline-admin',
-                firstName: 'Station',
-                lastName: 'Operator',
-                role: 'ADMIN',
-                orgId: 'offline-org',
-                isOffline: true,
-              });
-              return;
-            }
-          }
-          if (navigator.onLine && err?.status === 401) {
-            clearSession();
+        if(!getAccessToken())return;
+        try{
+          setUser(await getMe());
+        }catch(err:any){
+          if(err.status===401 || err.status===403){clearSession();return}
+          // Local access requires an existing authorized session.
+          if(err.message?.startsWith('Unable to connect') || [502,503,504].includes(err.status)){
+            const cached=await offlineUser();
+            if(cached)setUser(cached);
           }
         }
       } finally {
@@ -651,6 +622,7 @@ function App() {
       }
 
       setDashboard(next);
+      setIsOnline(!next.isOffline);
 
       const matched = sessionId ? next.activeSessions?.find((s) => s.id === sessionId) : null;
       if (matched) {
@@ -667,7 +639,7 @@ function App() {
       );
       if (checkedInStaff.length > 0) {
         const breakResults = await Promise.all(
-          checkedInStaff.map(async (emp) => [emp.id, await getEmployeeBreak(emp.id)] as const)
+          checkedInStaff.map(async (emp) => [emp.id, await (next.isOffline?cachedBreak(emp.id):getEmployeeBreak(emp.id))] as const)
         );
         setBreaks(Object.fromEntries(breakResults));
       }
@@ -693,9 +665,13 @@ function App() {
     const onVisible = () => {
       if (typeof document !== 'undefined' && !document.hidden) void load(true);
     };
+    window.addEventListener('online',onVisible);
+    window.addEventListener('timelogic:sync_complete',onVisible);
     document.addEventListener('visibilitychange', onVisible);
     return () => {
       clearInterval(interval);
+      window.removeEventListener('online',onVisible);
+      window.removeEventListener('timelogic:sync_complete',onVisible);
       document.removeEventListener('visibilitychange', onVisible);
     };
   }, [user, sessionId, search]);
@@ -712,7 +688,14 @@ function App() {
 
   useEffect(() => {
     if (user?.organization?.hasStudents && activeTab === 'students') {
-      void loadStudents();
+      const reload=()=>void loadStudents();
+      reload();
+      window.addEventListener('online',reload);
+      window.addEventListener('timelogic:sync_complete',reload);
+      return ()=>{
+        window.removeEventListener('online',reload);
+        window.removeEventListener('timelogic:sync_complete',reload);
+      };
     }
   }, [user, studentSearch, activeTab]);
 
@@ -777,7 +760,7 @@ function App() {
   }
 
   // Handle Check-In and Check-Out
-  async function handleAttendanceAction(faceOverride?: string, framesOverride?: string[]) {
+  async function handleAttendanceAction(faceOverride?: string, framesOverride?: string[], direction=headDirection) {
     if (!pendingAction || !password) return;
     const { type, employee } = pendingAction;
 
@@ -806,15 +789,14 @@ function App() {
     setActionBusy(true);
     setError('');
     try {
-      const empName = `${employee.firstName} ${employee.lastName}`;
       const result =
         type === 'check_in'
-          ? await manualCheckIn(employee.id, sessionId, password, currentFaceImage || undefined, currentLivenessFrames, empName)
-          : await manualCheckOut(employee.id, employee.attendance?.sessionId || sessionId || undefined, password, empName);
+          ? await manualCheckIn(employee.id, sessionId, password, currentFaceImage || undefined, currentLivenessFrames, direction)
+          : await manualCheckOut(employee.id, employee.attendance?.sessionId || sessionId || undefined, password);
 
       const actionText = type === 'check_in' ? 'checked in' : 'checked out';
       const eventTime = formatTime(
-        result.clockInTime || result.clockOutTime || result.serverTime,
+        (type==='check_in'?result.clockInTime:result.clockOutTime) || result.serverTime,
         dashboard?.organization.timezone
       );
 
@@ -876,9 +858,7 @@ function App() {
       setResetCountdown(7);
 
       closeModal();
-      if (!result.isOffline) {
-        await load(true);
-      }
+      if(!result.isOffline)await load(true);
     } catch (e: unknown) {
       const err = e as Error & { code?: string };
       if (err.code === 'FACE_NOT_ENROLLED') {
@@ -911,7 +891,7 @@ function App() {
       }));
 
       setNotice(
-        activeBreak
+        updatedBreak.isOffline ? "Break saved on this kiosk. Sync pending." : activeBreak
           ? `✓ ${employee.firstName} ${employee.lastName} ended break.`
           : `☕ ${employee.firstName} ${employee.lastName} is now on break.`
       );
@@ -927,13 +907,10 @@ function App() {
     setStudentBusy(student.id);
     setError('');
     try {
-      if (student.todayAttendance?.checkInTime && !student.todayAttendance.checkOutTime) {
-        await checkOutStudent(student.id);
-        setNotice(`✓ Student ${student.firstName} ${student.lastName} checked out.`);
-      } else {
-        await checkInStudent(student.id);
-        setNotice(`✓ Student ${student.firstName} ${student.lastName} checked in.`);
-      }
+      const leaving=student.todayAttendance?.checkInTime && !student.todayAttendance.checkOutTime;
+      const record=await (leaving?checkOutStudent(student.id):checkInStudent(student.id));
+      setNotice(student.firstName+' '+student.lastName+(leaving?' checked out.':' checked in.')+
+        (record.isOffline?' Saved on this kiosk. Sync pending.':''));
       await loadStudents();
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Student action failed.');
@@ -1096,10 +1073,12 @@ function App() {
             <span>{isOnline ? 'Online' : 'Offline'}</span>
           </div>
 
+          {offlineStatus ? <SyncHistory label={offlineStatus}/> : <span>Online access only</span>}
+          {reviewCount>0 && <strong role="alert">{reviewCount} need review</strong>}
           {/* Pending Sync Outbox Badge */}
           {pendingSyncCount > 0 && (
             <button
-              onClick={() => syncOutboxNow()}
+              onClick={() => void syncOutboxNow().catch(()=>setError('Upload paused. Records remain on this station.'))}
               disabled={syncingNow || !isOnline}
               style={{
                 display: 'flex',
@@ -1171,7 +1150,9 @@ function App() {
           >
             <WifiOff size={18} style={{ flexShrink: 0, color: '#fde68a' }} />
             <span>
-              <strong>Offline Kiosk Mode Active:</strong> No internet connection detected. Employee clock-ins are being securely saved on this device and will automatically sync to cloud once connected.
+              <strong>Offline.</strong> {offlineStatus.startsWith('Offline ready')
+                  ? 'Prepared employees can use this kiosk. Keep it open for automatic sync when the connection returns.'
+                  : 'Check offline readiness. Only actions confirmed as saved on this device are queued.'}
             </span>
           </div>
         )}
@@ -2222,6 +2203,8 @@ function App() {
                   </p>
                 )}
 
+                {offlineStatus && <p className="muted">{readyIds.includes(pendingAction.employee.id)
+                  ? 'Offline credentials saved on this kiosk.' : 'Waiting for offline access. Keep the kiosk connected during setup.'}</p>}
                 {/* Password Input */}
                 <div className="form-group">
                   <label>
@@ -2235,6 +2218,18 @@ function App() {
                     placeholder="Enter personal password"
                     autoFocus
                   />
+                  {offlineStatus && isOnline && hasEnrolledFace(pendingAction.employee) && (
+                    <button type="button" className="btn secondary" disabled={!password || actionBusy}
+                      onClick={async()=>{
+                        setActionBusy(true);
+                        try{
+                          await prepareEmployee(pendingAction.employee.id,password);
+                          setError('');
+                          setNotice('Offline access prepared for this employee.');
+                        }catch(err:any){setError(err.message)}
+                        finally{setActionBusy(false)}
+                      }}>{readyIds.includes(pendingAction.employee.id)?'Refresh':'Prepare'} offline access</button>
+                  )}
                 </div>
 
                 {/* Face Biometric Verification — STRICTLY ONLY for check_in */}
@@ -2246,11 +2241,12 @@ function App() {
                     </label>
                     <FaceCapture
                       key={faceCaptureKey}
-                      onCapture={(image, frames) => {
+                      onCapture={(image, frames, direction) => {
                         setFaceImage(image);
                         setLivenessFrames(frames || []);
+                        setHeadDirection(direction||0);
                         if (password && frames && frames.length >= 3) {
-                          window.setTimeout(() => void handleAttendanceAction(image, frames), 0);
+                          window.setTimeout(() => void handleAttendanceAction(image, frames, direction), 0);
                         }
                       }}
                       onError={(msg) => setError(msg)}

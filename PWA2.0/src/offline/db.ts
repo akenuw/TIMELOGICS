@@ -1,408 +1,178 @@
-// ============================================================================
-// TimeLogic Kiosk Offline Database Engine (IndexedDB)
-// Provides zero-downtime offline storage for Roster, Auth, and Outbox.
-// ============================================================================
+import type { AdminUser, Dashboard, Employee, Session, BreakRecord, Student } from '../api';
 
-import type { AdminUser, Employee, Session } from '../api';
-
-const DB_NAME = 'timelogic_kiosk_offline';
-const DB_VERSION = 1;
-
-export interface OutboxRecord {
-  clientEventId: string;
-  employeeId: string;
-  employeeName: string;
-  type: 'check_in' | 'check_out';
-  sessionId?: string;
-  timestamp: string;
-  password: string;
-  faceImage?: string;
-  status: 'PENDING' | 'SYNCED' | 'FAILED';
-  createdAt: string;
-  error?: string;
+export interface Lease {
+  token:string; anchor:number; until:number;
+  windows?: (Session & {close:Record<string,string>})[];
 }
-
-export interface CachedAuth {
-  key: string;
-  user: AdminUser;
-  identifier: string;
-  passwordHash: string; // SHA-256 hash for offline verification
-  cachedAt: number;
-  accessToken?: string;
-  refreshToken?: string;
+export interface Punch {
+  clientEventId:string; employeeId:string; type:'check_in'|'check_out'|import('./actions').Action; breakId?:string; sessionId:string;
+  capturedAt:string; sequence:number; checkInId?:string; recordId?:string;
+  model?:string; score?:number; liveness?:boolean; anchor:number; device:string; org:string;
+  elapsed:number; restarted:boolean; clockChanged:boolean;
 }
+export interface Envelope {
+  event:Punch; token:string; payload:string; proof:string; signature:string; error?:string;
+}
+interface Box { iv:string; ciphertext:string }
+export interface State {
+  user:AdminUser; device:string; lease:Lease; wall:number; origin:number; monotonic:number;
+  dashboard?:Dashboard; sequence:number; queue:Envelope[];
+  breaks?:Record<string,{from?:string;to?:string;zone?:string;recordId?:string;last:BreakRecord|null}>;
+  students?: Student[];
+  studentsZone?:string;
+  credentials:Record<string,{revision?:string;bcryptSalt?:string;salt:string; box:Box; attempts:number; lockedUntil:number}>;
+  receipts:{time:string;status:string;id:string}[];
+}
+type Keys = {vault:CryptoKey; signing:CryptoKeyPair};
+const scope = 'timelogic.station.scope.v2';
+const encoder = new TextEncoder();
+export const bytes = (s:string) => encoder.encode(s);
+export function b64(buf:ArrayBuffer) {
+  const data=new Uint8Array(buf);
+  let binary='';
+  for(let i=0;i<data.length;i+=8192) binary+=String.fromCharCode(...data.subarray(i,i+8192));
+  return btoa(binary);
+}
+export const un64 = (s:string) => Uint8Array.from(atob(s),c=>c.charCodeAt(0));
 
-let dbInstance: IDBDatabase | null = null;
-
-export async function getDB(): Promise<IDBDatabase> {
-  if (dbInstance) return dbInstance;
-
-  return new Promise((resolve, reject) => {
-    const request = indexedDB.open(DB_NAME, DB_VERSION);
-
-    request.onupgradeneeded = (event) => {
-      const db = (event.target as IDBOpenDBRequest).result;
-
-      // 1. Roster store: cached employees
-      if (!db.objectStoreNames.contains('roster')) {
-        const rosterStore = db.createObjectStore('roster', { keyPath: 'id' });
-        rosterStore.createIndex('employeeCode', 'employeeCode', { unique: false });
-        rosterStore.createIndex('email', 'email', { unique: false });
-      }
-
-      // 2. Sessions store: cached active sessions
-      if (!db.objectStoreNames.contains('sessions')) {
-        db.createObjectStore('sessions', { keyPath: 'id' });
-      }
-
-      // 3. Outbox store: queued attendance records waiting for sync
-      if (!db.objectStoreNames.contains('outbox')) {
-        const outboxStore = db.createObjectStore('outbox', { keyPath: 'clientEventId' });
-        outboxStore.createIndex('status', 'status', { unique: false });
-        outboxStore.createIndex('createdAt', 'createdAt', { unique: false });
-      }
-
-      // 4. Station auth store: cached station admin credentials
-      if (!db.objectStoreNames.contains('auth_cache')) {
-        db.createObjectStore('auth_cache', { keyPath: 'key' });
-      }
-    };
-
-    request.onsuccess = () => {
-      dbInstance = request.result;
-      resolve(dbInstance);
-    };
-
-    request.onerror = () => {
-      reject(request.error);
-    };
+async function database() {
+  return new Promise<IDBDatabase>((resolve,reject)=>{
+    // Separate from the legacy password-bearing outbox. Never replay it as trusted evidence.
+    const req=indexedDB.open('timelogic_station_v2',1);
+    req.onupgradeneeded=()=>req.result.createObjectStore('vault');
+    req.onsuccess=()=>resolve(req.result);
+    req.onerror=()=>reject(req.error);
   });
 }
-
-// ─── Cryptographic Hash for Offline Station Login ───────────────────────────
-async function hashCredential(input: string): Promise<string> {
-  const enc = new TextEncoder();
-  const data = enc.encode(`timelogic_salt_${input}`);
-  const hashBuffer = await crypto.subtle.digest('SHA-256', data);
-  const hashArray = Array.from(new Uint8Array(hashBuffer));
-  return hashArray.map((b) => b.toString(16).padStart(2, '0')).join('');
-}
-
-// ─── Station Auth Cache ─────────────────────────────────────────────────────
-export async function cacheStationAuth(
-  user: AdminUser,
-  identifier: string,
-  password: string,
-  tokens?: { accessToken?: string; refreshToken?: string }
-): Promise<void> {
+async function access<T>(key:string,value?:T) {
+  const db=await database();
   try {
-    const db = await getDB();
-    const passwordHash = await hashCredential(password);
-    const entry: CachedAuth = {
-      key: 'current_station',
-      user,
-      identifier: identifier.trim().toLowerCase(),
-      passwordHash,
-      accessToken: tokens?.accessToken || localStorage.getItem('timelogic_admin_access') || undefined,
-      refreshToken: tokens?.refreshToken || localStorage.getItem('timelogic_admin_refresh') || undefined,
-      cachedAt: Date.now(),
-    };
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction('auth_cache', 'readwrite');
-      tx.objectStore('auth_cache').put(entry);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
+    return await new Promise<T>((resolve,reject)=>{
+      const tx=db.transaction('vault',value===undefined?'readonly':'readwrite');
+      const store=tx.objectStore('vault');
+      const req=value===undefined?store.get(key):store.put(value,key);
+      tx.oncomplete=()=>resolve(req.result);
+      tx.onabort=()=>reject(tx.error || new Error('Station storage failed'));
     });
-  } catch (err) {
-    console.warn('[OfflineDB] Could not cache station auth:', err);
-  }
+  } finally {db.close()}
 }
-
-export async function getStationAuthCache(): Promise<CachedAuth | null> {
-  try {
-    const db = await getDB();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction('auth_cache', 'readonly');
-      const req = tx.objectStore('auth_cache').get('current_station');
-      req.onsuccess = () => resolve(req.result || null);
-      req.onerror = () => reject(tx.error);
-    });
-  } catch {
-    return null;
-  }
-}
-
-export async function verifyOfflineStationAuth(identifier: string, password: string): Promise<AdminUser | null> {
-  try {
-    const db = await getDB();
-    const entry: CachedAuth | null = await new Promise((resolve, reject) => {
-      const tx = db.transaction('auth_cache', 'readonly');
-      const req = tx.objectStore('auth_cache').get('current_station');
-      req.onsuccess = () => resolve(req.result || null);
-      req.onerror = () => reject(tx.error);
-    });
-
-    if (!entry) return null;
-
-    const cleanInput = identifier.trim().toLowerCase();
-    const storedIdent = entry.identifier.toLowerCase();
-    const storedUserEmail = (entry.user.organization?.name || '').toLowerCase();
-
-    // Check identifier match (email or employee code or current station)
-    const matchesIdent = cleanInput === storedIdent ||
-      cleanInput === (entry.user as any).email?.toLowerCase() ||
-      cleanInput === (entry.user as any).employeeCode?.toLowerCase() ||
-      cleanInput === storedUserEmail;
-
-    if (!matchesIdent) return null;
-
-    const hash = await hashCredential(password);
-    if (hash === entry.passwordHash) {
-      if (entry.accessToken) localStorage.setItem('timelogic_admin_access', entry.accessToken);
-      if (entry.refreshToken) localStorage.setItem('timelogic_admin_refresh', entry.refreshToken);
-      return entry.user;
-    }
-    return null;
-  } catch (err) {
-    console.error('[OfflineDB] Error checking offline station auth:', err);
-    return null;
-  }
-}
-
-// ─── Roster & Sessions Cache ────────────────────────────────────────────────
-export async function cacheRosterAndSessions(employees: Employee[], sessions: Session[]): Promise<void> {
-  if (!Array.isArray(employees)) return;
-  try {
-    const pending = await getPendingOutbox();
-    // Do not overwrite pending outbox items with stale server attendance states
-    for (const item of pending) {
-      const emp = employees.find(
-        (e) =>
-          e.id === item.employeeId ||
-          `${e.firstName} ${e.lastName}`.toLowerCase() === item.employeeName.toLowerCase() ||
-          e.employeeCode?.toLowerCase() === item.employeeName.toLowerCase()
-      );
-      if (emp) {
-        if (item.type === 'check_in') {
-          emp.attendance = {
-            ...(emp.attendance || {}),
-            sessionId: item.sessionId || emp.attendance?.sessionId,
-            clockInTime: item.timestamp,
-            clockOutTime: null,
-            status: 'PRESENT',
-          };
-        } else if (item.type === 'check_out') {
-          if (emp.attendance) {
-            emp.attendance.clockOutTime = item.timestamp;
-          }
-        }
-      }
-    }
-
-    const db = await getDB();
-    const tx = db.transaction(['roster', 'sessions'], 'readwrite');
-    const rosterStore = tx.objectStore('roster');
-    const sessionsStore = tx.objectStore('sessions');
-
-    // Clear and refill with latest fresh server copy
-    rosterStore.clear();
-    for (const emp of employees) {
-      rosterStore.put(emp);
-    }
-
-    sessionsStore.clear();
-    for (const s of sessions) {
-      sessionsStore.put(s);
-    }
-
-    return new Promise((resolve, reject) => {
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-  } catch (err) {
-    console.warn('[OfflineDB] Failed to cache roster:', err);
-  }
-}
-
-export async function getCachedRoster(): Promise<{ employees: Employee[]; sessions: Session[] }> {
-  try {
-    const db = await getDB();
-    const tx = db.transaction(['roster', 'sessions', 'outbox'], 'readonly');
-
-    const employeesPromise = new Promise<Employee[]>((resolve, reject) => {
-      const req = tx.objectStore('roster').getAll();
-      req.onsuccess = () => resolve(req.result || []);
-      req.onerror = () => reject(tx.error);
-    });
-
-    const sessionsPromise = new Promise<Session[]>((resolve, reject) => {
-      const req = tx.objectStore('sessions').getAll();
-      req.onsuccess = () => resolve(req.result || []);
-      req.onerror = () => reject(tx.error);
-    });
-
-    const outboxPromise = new Promise<OutboxRecord[]>((resolve, reject) => {
-      const req = tx.objectStore('outbox').getAll();
-      req.onsuccess = () => {
-        const items = (req.result || []) as OutboxRecord[];
-        resolve(items.filter((i) => i.status === 'PENDING'));
+async function deviceKeys():Promise<Keys> {
+  return navigator.locks.request('tl-keys',async()=>{
+    let keys=await access<Keys>('keys');
+    if (!keys) {
+      keys={
+        vault:await crypto.subtle.generateKey({name:'AES-GCM',length:256},false,['encrypt','decrypt']),
+        signing:await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},false,['sign','verify'])
       };
-      req.onerror = () => reject(tx.error);
-    });
-
-    const [employees, sessions, outbox] = await Promise.all([employeesPromise, sessionsPromise, outboxPromise]);
-
-    // Overlay pending outbox records onto employees so count is 100% accurate
-    for (const item of outbox) {
-      const emp = employees.find(
-        (e) =>
-          e.id === item.employeeId ||
-          `${e.firstName} ${e.lastName}`.toLowerCase() === item.employeeName.toLowerCase() ||
-          e.employeeCode?.toLowerCase() === item.employeeName.toLowerCase()
-      );
-      if (emp) {
-        if (item.type === 'check_in') {
-          emp.attendance = {
-            sessionId: item.sessionId || emp.attendance?.sessionId,
-            clockInTime: item.timestamp,
-            clockOutTime: null,
-            status: 'PRESENT',
-          };
-        } else if (item.type === 'check_out') {
-          if (emp.attendance) {
-            emp.attendance.clockOutTime = item.timestamp;
-          }
-        }
-      }
+      await access('keys',keys);
     }
-
-    return { employees, sessions };
-  } catch (err) {
-    console.error('[OfflineDB] Could not retrieve cached roster:', err);
-    return { employees: [], sessions: [] };
-  }
-}
-
-export async function findEmployeeOffline(query: string): Promise<Employee | null> {
-  const clean = query.trim().toLowerCase();
-  const { employees } = await getCachedRoster();
-  return (
-    employees.find((emp) =>
-      emp.email?.toLowerCase() === clean ||
-      emp.employeeCode?.toLowerCase() === clean ||
-      `${emp.firstName} ${emp.lastName}`.toLowerCase() === clean ||
-      emp.id === clean
-    ) || null
-  );
-}
-
-// ─── Outbox Queue (Attendance Actions) ──────────────────────────────────────
-export async function queueOfflineAttendance(action: {
-  employeeId: string;
-  employeeName: string;
-  type: 'check_in' | 'check_out';
-  sessionId?: string;
-  password: string;
-  faceImage?: string;
-  timestamp?: string;
-}): Promise<OutboxRecord> {
-  const db = await getDB();
-  const clientEventId = typeof crypto !== 'undefined' && crypto.randomUUID
-    ? crypto.randomUUID()
-    : `evt-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
-
-  const timestamp = action.timestamp || new Date().toISOString();
-
-  const record: OutboxRecord = {
-    clientEventId,
-    employeeId: action.employeeId,
-    employeeName: action.employeeName,
-    type: action.type,
-    sessionId: action.sessionId,
-    timestamp,
-    password: action.password,
-    faceImage: action.faceImage,
-    status: 'PENDING',
-    createdAt: new Date().toISOString(),
-  };
-
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(['outbox', 'roster'], 'readwrite');
-    tx.objectStore('outbox').put(record);
-
-    // Update employee record directly in local roster store so getCachedRoster() reflects it immediately!
-    const rosterStore = tx.objectStore('roster');
-    const allReq = rosterStore.getAll();
-    allReq.onsuccess = () => {
-      const allEmps: Employee[] = allReq.result || [];
-      const emp = allEmps.find(
-        (e) =>
-          e.id === action.employeeId ||
-          `${e.firstName} ${e.lastName}`.toLowerCase() === action.employeeName.toLowerCase() ||
-          e.employeeCode?.toLowerCase() === action.employeeName.toLowerCase()
-      );
-      if (emp) {
-        if (action.type === 'check_in') {
-          emp.attendance = {
-            ...(emp.attendance || {}),
-            sessionId: action.sessionId || emp.attendance?.sessionId,
-            clockInTime: timestamp,
-            clockOutTime: null,
-            status: 'PRESENT',
-          };
-        } else if (action.type === 'check_out') {
-          emp.attendance = {
-            ...(emp.attendance || {}),
-            clockOutTime: timestamp,
-          };
-        }
-        rosterStore.put(emp);
-      }
-    };
-
-    tx.oncomplete = () => {
-      window.dispatchEvent(new CustomEvent('timelogic:outbox_changed'));
-      resolve(record);
-    };
-    tx.onerror = () => reject(tx.error);
+    return keys;
   });
 }
-
-export async function getPendingOutbox(): Promise<OutboxRecord[]> {
-  try {
-    const db = await getDB();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction('outbox', 'readonly');
-      const req = tx.objectStore('outbox').getAll();
-      req.onsuccess = () => {
-        const records = (req.result || []) as OutboxRecord[];
-        resolve(records.filter((r) => r.status === 'PENDING'));
-      };
-      req.onerror = () => reject(tx.error);
-    });
-  } catch {
-    return [];
-  }
+export async function seal(key:CryptoKey,value:unknown,context:string):Promise<Box> {
+  const iv=crypto.getRandomValues(new Uint8Array(12));
+  const ciphertext=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:bytes(context)},key,bytes(JSON.stringify(value)));
+  return {iv:b64(iv.buffer),ciphertext:b64(ciphertext)};
 }
-
-export async function getOutboxCount(): Promise<number> {
-  const pending = await getPendingOutbox();
-  return pending.length;
+export async function openBox<T>(key:CryptoKey,box:Box,context:string):Promise<T> {
+  const plain=await crypto.subtle.decrypt({name:'AES-GCM',iv:un64(box.iv),additionalData:bytes(context)},key,un64(box.ciphertext));
+  return JSON.parse(new TextDecoder().decode(plain));
 }
-
-export async function removeSyncedRecords(clientEventIds: string[]): Promise<void> {
-  if (!clientEventIds || clientEventIds.length === 0) return;
-  const db = await getDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction('outbox', 'readwrite');
-    const store = tx.objectStore('outbox');
-    for (const id of clientEventIds) {
-      store.delete(id);
-    }
-    tx.oncomplete = () => {
-      window.dispatchEvent(new CustomEvent('timelogic:outbox_changed'));
-      resolve();
-    };
-    tx.onerror = () => reject(tx.error);
+export async function publicKey() {
+  return crypto.subtle.exportKey('jwk',(await deviceKeys()).signing.publicKey);
+}
+export async function sign(payload:string) {
+  return b64(await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},(await deviceKeys()).signing.privateKey,bytes(payload)));
+}
+export function logoutStation(){ localStorage.removeItem(scope) }
+export function clock(lease:Lease) {
+  return {lease,wall:Date.now(),origin:performance.timeOrigin,monotonic:performance.now()};
+}
+export function now(s:State) {
+  const wall=Date.now()-s.wall;
+  const restarted=performance.timeOrigin!==s.origin;
+  const elapsed=Math.round(restarted?wall:performance.now()-s.monotonic);
+  const clockChanged=wall<0 || Math.abs(wall-elapsed)>30000;
+  return {elapsed,restarted,clockChanged,time:s.lease.anchor+elapsed};
+}
+// The clock and token must be from the same refresh, even when a live request stalls.
+export function submissionTime(current:State,started:number,initial?:State){
+  const source=initial??current;
+  if(source.user.orgId!==current.user.orgId || source.user.id!==current.user.id || source.device!==current.device)
+    throw Error('Station changed. Please retry.');
+  const t=now(source);
+  const delay=Math.round(performance.now()-started);
+  if(delay>t.elapsed+2 || t.clockChanged || now(current).clockChanged || !current.lease.until)
+    throw Error('Reconnect to verify station time and access.');
+  const elapsed=Math.max(0,t.elapsed-delay);
+  const time=source.lease.anchor+elapsed;
+  if(time>source.lease.until)throw Error('Reconnect to refresh offline access.');
+  return {...t,elapsed,time,lease:source.lease};
+}
+async function read(id:string) {
+  const box=await access<Box>(id);
+  return box?openBox<State>((await deviceKeys()).vault,box,id):undefined;
+}
+async function save(id:string,state:State) {
+  if(localStorage.getItem(scope)!==id) throw Error('Station session changed');
+  await access(id,await seal((await deviceKeys()).vault,state,id));
+}
+export async function activate(user:AdminUser,device:string,lease:Lease) {
+  const id=[user.orgId,user.id,device].join(':');
+  await navigator.locks.request('tl-station',async()=>{
+    const prev=await read(id);
+    localStorage.setItem(scope,id);
+    // A fresh login must fetch a fresh roster before offline use.
+    await save(id,{queue:prev?.queue??[],credentials:{},sequence:prev?.sequence??0,
+      receipts:prev?.receipts??[],user,device,...clock(lease)});
   });
+}
+export async function state(){
+  const id=localStorage.getItem(scope);
+  if(!id || !navigator.locks)return;
+  const s=await read(id);
+  if(localStorage.getItem(scope)===id)return s;
+}
+export async function change<T>(fn:(s:State)=>T|Promise<T>) {
+  return navigator.locks.request('tl-station',async()=>{
+    const id=localStorage.getItem(scope);
+    if(!id)throw Error('Sign in online to prepare this station');
+    const s=await read(id);
+    if(!s)throw Error('Station data unavailable');
+    const result=await fn(s);
+    await save(id,s);
+    return result;
+  });
+}
+export async function getOutboxCount(){return (await state())?.queue.length||0}
+export async function offlineUser(){
+  const s=await state();
+  if(s && s.dashboard && now(s).time<=s.lease.until && !now(s).clockChanged) return {...s.user,isOffline:true};
+}
+export function overlay(emp:Employee,s:State) {
+  const employee={...emp};
+  for(const {event:e} of s.queue){
+    if(e.employeeId!==emp.id)continue;
+    if(e.type==='check_in')employee.attendance={sessionId:e.sessionId,clockInTime:e.capturedAt,clockOutTime:null,status:'PRESENT'};
+    else if(e.type==='check_out')employee.attendance={...employee.attendance,clockOutTime:e.capturedAt};
+  }
+  return employee;
+}
+export async function localDashboard(sessionId?:string,search=''):Promise<Dashboard>{
+  const s=await state();
+  if(!s?.dashboard || now(s).time>s.lease.until || now(s).clockChanged)throw Error('Reconnect to refresh offline access');
+  const time=now(s).time;
+  const active=(x:Session)=>!!x.startTime && Date.parse(x.startTime)<=time && !!x.endTime && Date.parse(x.endTime)>=time;
+  const activeSessions=s.dashboard.activeSessions.filter(active);
+  for(const win of s.lease.windows||[]){
+    if(active(win) && !activeSessions.some(x=>typeof x.office==='object' && x.office?.id===(typeof win.office==='object' && win.office?.id)))activeSessions.push(win);
+  }
+  const selectedSession=activeSessions.find(x=>x.id===sessionId)||activeSessions[0]||null;
+  const officeId=typeof selectedSession?.office==='object'?selectedSession.office?.id:null;
+  const employees=s.dashboard.employees.filter(emp=> !officeId || !emp.officeId || emp.officeId===officeId ||
+    !!overlay(emp,s).attendance?.clockInTime).map(emp=>overlay(emp,s)).map(emp=>{
+    if(emp.attendance?.clockOutTime && emp.attendance.sessionId!==selectedSession?.id)return {...emp,attendance:null};
+    return emp;
+  }).filter(e=>[e.email,e.firstName,e.lastName,e.employeeCode].some(v=>v?.toLowerCase().includes(search.toLowerCase())));
+  return {...s.dashboard,employees,activeSessions,selectedSession,total:employees.length,isOffline:true,serverTime:new Date(time).toISOString()};
 }

@@ -1,0 +1,22 @@
+# TimeLogic kiosk pilot
+
+The existing Render backend owns attendance, employees and organization rules. The Cloudflare kiosk uses the same API. Keep the existing database and the Heroku face service. A successful startup check only proves that the app shell and models load.
+
+## Enable one organization
+
+1. Test with a separate organization first. Deploy the pilot version of deepface-service, including both original ONNX models and the authenticated /offline-template route, to the existing Heroku app. Configure the same private INTERNAL_SERVICE_SECRET on Heroku and Render. Coordinate this change with the existing online face client so regular verification remains available.
+2. Deploy the pilot backend, including OfflineStation, KioskRoster, KioskActions and OfflineSyncService, to the existing Render service. Keep DATABASE_URL and the existing DeepFace URL. Set KIOSK_OFFLINE_SECRET to a separate random secret of at least 32 characters and KIOSK_OFFLINE_ORG to the exact target organization ID. Enable KIOSK_OFFLINE_ENABLED=true for the pilot. Keep secrets in service settings. No SQL import or schema migration is needed for this update.
+3. Build PWA2.0 with npm ci and npm run build. The build needs the adjacent deepface-service/models directory. Deploy dist and the existing API proxy to the kiosk Pages project. Keep the same kiosk origin and browser profile. Verify worker installation, camera permissions and sufficient storage.
+4. Sign in online as an authorized ADMIN on the bound kiosk. Keep it connected until the readiness count includes the intended employees. An active employee needs manual or both attendance methods, a valid enrolled face, and a successful template download. Employee registration, face enrollment and initial device authorization require connectivity. Employees keep their existing password. New and changed records are refreshed online every five minutes and on reconnect.
+5. With a test account, verify a normal online punch. On an authorized test station disconnect the network, reload the kiosk, try an invalid password and a different face, then check in with the right password and camera challenge. Verify the pending count and restart without clearing site data. Test breaks and checkout under the assigned schedule. Test student attendance separately where enabled. Reconnect with the kiosk open. Compare the captured time, employee, shift, deductions and totals with the backend and refreshed admin views. Repeat the upload and confirm one attendance record.
+
+## Operation and recovery
+
+Offline access lasts up to 72 hours after the latest successful refresh. The kiosk estimates UTC from the server clock and elapsed device time. A restart relies on the device clock. An offline clock cannot independently establish exact server time. A spotted clock change blocks capture. Keep automatic time enabled. Only a saved confirmation means the action is in local storage.
+
+The kiosk verifies an enrolled face locally at employee check-in using YuNet and SFace and a directed movement challenge. It follows the existing password-only checkout workflow. The offline model differs from online DeepFace. Validate recognition and resistance to impersonation on the intended cameras before rollout. The device caches sensitive encrypted data. Use managed stations only. An offline kiosk cannot learn about server revocations until it reconnects.
+
+Keep the kiosk open for immediate reconnect attempts. If closed, reopen the same browser profile online. The worker caches application files and models only. Upload runs in the open kiosk and retries on reconnect or foreground activity. When the backend acknowledges an event, other clients can read it through their usual refresh. A rejected or conflicting action stays in Sync History for administrator review. Compare the original timestamps and records before retrying. Never clear site storage or switch profiles with pending records. Storage deletion can lose unsent events. If login expires, sign in again with the same authorized admin and device. Keep the signing secret and device binding until all outstanding events have been processed.
+
+Run node tests/kiosk-hybrid.cjs from the project root for a simulation using synthetic employee data, simulated camera responses, a mock database and real queue, encryption, signature and replay functions. A successful simulation does not verify a live camera, PostgreSQL or deployment.
+
