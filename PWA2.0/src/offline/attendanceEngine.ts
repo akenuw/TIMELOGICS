@@ -63,15 +63,19 @@ export async function capture(type:'check_in'|'check_out',employeeId:string,sess
     try{
       const input=cred.bcryptSalt?await hash(password,cred.bcryptSalt):password;
       secret=await openBox<Secret>(await passwordKey(input,cred.salt),cred.box,employeeId);
-      if(checkIn){
-        if(frames.length!==3)throw Error('Complete the camera challenge.');
-        score=await runFace({frames,template:secret.template,direction});
-      }
     }catch(error){
       if(++cred.attempts>=5){cred.lockedUntil=t.time+900000;cred.attempts=0}
       return {error:error instanceof DOMException?'Incorrect offline password.':(error as Error).message};
     }
     cred.attempts=0;
+    if(checkIn){
+      try{
+        if(frames.length!==3)throw Error('Complete the camera challenge.');
+        score=await runFace({frames,template:secret.template,direction});
+      }catch(error){
+        return {error:(error as Error).message || 'Face verification failed. Please retry.'};
+      }
+    }
     const previous=pending.slice().reverse().find(x=>x.event.type==='check_in' && x.event.sessionId===sessionId)?.event;
     const e:Punch={type,employeeId,sessionId,clientEventId:id,device:s.device,org:s.user.orgId,
       anchor:t.lease.anchor,capturedAt:new Date(t.time).toISOString(),elapsed:t.elapsed,restarted:t.restarted,
